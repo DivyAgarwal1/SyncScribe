@@ -1,8 +1,14 @@
 node_modules/
 dist/
 .env
+.env.local
 server/db/
+server/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 client/node_modules/
 server/node_modules/
 client/dist/
 .DS_Store
+coverage/

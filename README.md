@@ -1,73 +1,140 @@
 <div align="center">
-  <img src="client/src/assets/logo.jpg" alt="SyncScribe Logo" width="150" style="border-radius: 20px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); margin-bottom: 20px;"/>
+  <img src="client/src/assets/logo.jpg" alt="SyncScribe Logo" width="120" style="border-radius: 20px; margin-bottom: 12px;" />
 
   # SyncScribe
-  
-  **A high-performance, real-time collaborative workspace and text editor.**
-  
+
+  **Real-time collaborative document workspace powered by Yjs CRDTs, WebSockets, Role-Based Access Control, and Version History.**
+
+  [![CI](https://github.com/DivyAgarwal1/syncscribe/actions/workflows/ci.yml/badge.svg)](https://github.com/DivyAgarwal1/syncscribe/actions/workflows/ci.yml)
+  [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+  [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+  [![Yjs](https://img.shields.io/badge/CRDT-Yjs-4f46e5)](https://yjs.dev/)
+
   [Live Demo](https://syncscribe-editor.onrender.com)
 </div>
 
-<br />
+---
 
-## 📖 Overview
+## Overview
 
-**SyncScribe** is a production-ready, real-time collaborative document editor designed for modern teams. Built with modern web technologies, it allows multiple users to write, edit, and create together in a unified workspace with zero merge conflicts.
+**SyncScribe** is a full-stack collaborative text editor built for conflict-free multi-user editing. It combines **Yjs CRDTs** over authenticated WebSockets with **offline-first IndexedDB caching**, **server-side RBAC enforcement**, **version history snapshots**, and optional **Redis Pub/Sub** horizontal scaling.
 
-Engineered with low-latency WebSockets and the Yjs CRDT (Conflict-free Replicated Data Type) algorithm, SyncScribe ensures that your keystrokes are synchronized across the globe in milliseconds, while maintaining a robust offline-first local cache.
+---
 
-## ✨ Features
+## Architecture
 
-- **Real-Time Collaboration:** Millisecond-level synchronization using WebSockets and the Yjs CRDT algorithm.
-- **Live Typing Awareness:** See exactly who is in the room with floating avatars and view live "typing..." indicators.
-- **Rich Text Formatting:** A powerful WYSIWYG editor powered by Quill.js, supporting code syntax highlighting, image embeds, and advanced text layouts.
-- **Modern Authentication UI:** A beautiful, enterprise-grade split-screen landing page with persistent user identities.
-- **Offline Resilience:** Built-in IndexedDB caching allows you to continue writing if your internet drops, syncing silently when reconnected.
-- **File Portability:** Import local `.txt` or `.html` files directly into a live room, and export your finished work with a single click.
-- **In-Document Live Chat:** A synchronized, timezone-aware side-panel chat for team communication while editing.
+```mermaid
+flowchart LR
+  subgraph Clients["React 19 + Quill 2 Clients"]
+    A["Client A (Editor)\nY.Doc + IndexedDB"]
+    B["Client B (Viewer)\nY.Doc + IndexedDB"]
+  end
 
-## 🛠️ Tech Stack
+  subgraph Server["Node.js + Express 5 + ws"]
+    AUTH["JWT Auth (httpOnly Cookie)\n& bcrypt Password Hashing"]
+    API["REST API\n/api/auth · /api/docs · /snapshots"]
+    WS["Yjs WSManager\nServer-Side RBAC & Rate Limiting"]
+  end
 
-- **Frontend:** React (Vite), CSS3
-- **Editor Engine:** Quill.js
-- **CRDT / Sync:** Yjs, y-websocket, y-indexeddb
-- **Backend:** Node.js, Express.js, ws (WebSockets)
-- **Database:** y-leveldb (Embedded NoSQL)
+  DB[("SQLite (WAL)\nUsers, Docs, Permissions,\nYjs State & Snapshots")]
+  REDIS[("Redis Pub/Sub\n(Optional Multi-Instance Sync)")]
 
-## 🚀 Quick Start (Local Development)
-
-To run SyncScribe locally on your machine:
-
-### 1. Clone the repository
-```bash
-git clone https://github.com/your-username/syncscribe.git
-cd syncscribe
+  A <-->|"HTTP + WS (JWT Cookie)"| Server
+  B <-->|"HTTP + WS (Read-Only Enforced)"| Server
+  API <--> DB
+  WS <--> DB
+  WS <-->|"REDIS_URL"| REDIS
 ```
 
-### 2. Install dependencies
-This unified command will install the required dependencies for both the frontend client and the backend server.
+---
+
+## Key Features
+
+- **Real-Time CRDT Collaboration:** Sub-100ms synchronization using Yjs, `y-protocols`, and `y-quill` with zero merge conflicts.
+- **Secure Authentication:** Email/password auth with `bcryptjs` password hashing and `httpOnly` JWT session cookies (no credentials stored in `localStorage`).
+- **Role-Based Access Control (RBAC):** Document owners can set link access (`editor`, `viewer`, or `none`) and invite collaborators by email. Viewers are enforced **server-side** on the WebSocket sync protocol—unauthorized write updates are dropped.
+- **Version History & Time-Travel:** Save named snapshots of any document and restore previous versions cleanly with automatic pre-restore backups.
+- **Offline Resilience:** Local `y-indexeddb` caching lets users keep editing offline and silently merges updates upon reconnection.
+- **Live Presence & Room Chat:** Real-time collaborator cursors, online avatars, join/leave notifications, and a synced room chat with typing indicators.
+- **Safe Import & Multi-Format Export:** Sanitized `.html` (via `DOMPurify`) and `.txt` import; one-click export to `.txt`, `.html`, `.md` (Markdown via `Turndown`), and print/PDF.
+- **Horizontal Scaling & Observability:** Optional Redis Pub/Sub bridge (`REDIS_URL`) for syncing Yjs updates across multiple server instances, plus `/health` metrics, rate limiting, and graceful shutdown.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 19, Vite 8, Quill 2, `quill-cursors`, `highlight.js`, `DOMPurify`, `Turndown` |
+| **CRDT & Sync** | Yjs, `y-protocols`, `y-websocket`, `y-indexeddb`, `y-quill` |
+| **Backend** | Node.js 22+, Express 5, `ws`, `bcryptjs`, `jsonwebtoken`, `express-rate-limit` |
+| **Storage & Scaling** | SQLite (`node:sqlite` in WAL mode), optional Redis (`ioredis`) Pub/Sub |
+| **Quality & CI** | `oxlint`, Vitest, `node:test`, GitHub Actions |
+
+---
+
+## API Overview
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/auth/register` | Create account (bcrypt hash + `httpOnly` JWT cookie) |
+| `POST` | `/api/auth/login` | Authenticate user and set session cookie |
+| `POST` | `/api/auth/logout` | Clear session cookie |
+| `GET` / `PATCH` | `/api/auth/me` | Get or update current user profile |
+| `GET` / `POST` | `/api/docs` | List user's documents or create a new document |
+| `GET` / `PATCH` / `DELETE` | `/api/docs/:id` | Get metadata/role, update title/sharing, or delete (owner) |
+| `POST` / `DELETE` | `/api/docs/:id/permissions` | Invite/update or remove collaborators (owner) |
+| `GET` / `POST` | `/api/docs/:id/snapshots` | List or create version history snapshots |
+| `POST` | `/api/docs/:id/snapshots/:snapId/restore` | Restore a snapshot (with auto-backup) |
+| `GET` | `/health` | Health status and active WebSocket/room metrics |
+
+---
+
+## Local Development
+
+### 1. Clone & Install
 ```bash
+git clone https://github.com/DivyAgarwal1/syncscribe.git
+cd syncscribe
 npm run install-all
 ```
 
-### 3. Run the application
-This will build the frontend client and start the backend WebSocket server.
+### 2. Configure Environment
+Copy `.env.example` to `server/.env` and set a strong `JWT_SECRET`:
+```bash
+cp .env.example server/.env
+```
+
+### 3. Run in Development Mode
+In two terminals:
+```bash
+npm run dev:server   # HTTP + WebSocket server on http://localhost:1234
+npm run dev:client   # Vite dev server on http://localhost:5173 (proxies /api)
+```
+
+Or build and serve everything from the single Express server:
 ```bash
 npm run build
 npm start
+# Open http://localhost:1234
 ```
-*Note: The application will be accessible at `http://localhost:1234`*
 
-## 🌍 Deployment
-
-SyncScribe is architected as a monorepo and is fully configured for 1-click deployment on modern cloud platforms like Render, Railway, or Heroku.
-
-1. Connect your GitHub repository to Render as a **Web Service**.
-2. Set the Build Command to: `npm run heroku-postbuild`
-3. Set the Start Command to: `npm start`
-4. Deploy!
+### 4. Lint & Test
+```bash
+npm run lint
+npm test
+```
 
 ---
-<div align="center">
-  <i>Engineered with passion.</i>
-</div>
+
+## Deployment
+
+SyncScribe is configured as a single-service monorepo for platforms like **Render**, **Railway**, or **Fly.io**:
+
+1. **Build Command:** `npm run heroku-postbuild`
+2. **Start Command:** `npm start`
+3. **Environment Variables:**
+   - `NODE_ENV=production`
+   - `JWT_SECRET=<strong-random-secret>`
+   - `DB_PATH=/var/data/syncscribe.sqlite` *(mount a persistent disk so SQLite survives redeploys)*
+   - `REDIS_URL=<redis-connection-string>` *(optional, for multi-instance WebSocket scaling)*

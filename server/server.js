@@ -1,42 +1,45 @@
-const process = require('process');
-const path = require('path');
-const fs = require('fs');
-
-// Set up Yjs persistence using y-leveldb.
-// We must set this before requiring y-websocket/bin/utils.
-const dbDir = path.join(__dirname, 'db');
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir);
-}
-process.env.YPERSISTENCE = dbDir;
-
-const WebSocket = require('ws');
+require('dotenv').config();
 const http = require('http');
-const express = require('express');
-const { setupWSConnection } = require('y-websocket/bin/utils');
+const WebSocket = require('ws');
+const { initDb, closeDb } = require('./src/db');
+const { WSManager } = require('./src/wsManager');
+const { createApp } = require('./src/app');
 
 const port = process.env.PORT || 1234;
+const WS_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
 
-const app = express();
+initDb();
 
-// Serve the compiled frontend client from client/dist
-const clientDistPath = path.join(__dirname, '../client/dist');
-app.use(express.static(clientDistPath));
+const wsManager = new WSManager();
+wsManager.initRedis();
 
-// Fallback to serving index.html for SPA routing
-app.use((req, res) => {
-  res.sendFile(path.join(clientDistPath, 'index.html'));
-});
-
+const app = createApp(wsManager);
 const server = http.createServer(app);
 
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+  server,
+  maxPayload: WS_MAX_PAYLOAD_BYTES,
+});
 
 wss.on('connection', (conn, req) => {
-  console.log('New connection established');
-  setupWSConnection(conn, req);
+  wsManager.handleConnection(conn, req);
 });
 
 server.listen(port, () => {
-  console.log(`Web and WebSocket Server running on port ${port}`);
+  console.log(`SyncScribe HTTP & WebSocket server listening on port ${port}`);
 });
+
+async function shutdown(signal) {
+  console.log(`\nReceived ${signal}. Gracefully shutting down...`);
+  await wsManager.shutdown();
+  wss.close(() => {
+    server.close(() => {
+      closeDb();
+      console.log('Shutdown complete.');
+      process.exit(0);
+    });
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -1,181 +1,243 @@
 import React, { useState, useEffect } from 'react';
+import toast from 'react-hot-toast';
 import logo from './assets/logo.jpg';
+import { api } from './api';
+import { setPendingImport } from './utils/importBuffer';
 
-export default function Dashboard({ onLogin }) {
-  const [roomCode, setRoomCode] = useState('');
-  const [recentDocs, setRecentDocs] = useState([]);
-
-  useEffect(() => {
-    const stored = JSON.parse(localStorage.getItem('recentDocs') || '[]');
-    setRecentDocs(stored.sort((a, b) => b.lastVisited - a.lastVisited));
-    document.body.classList.remove('dark-mode');
-  }, []);
+export default function Dashboard({ user, onAuthSuccess, onLogout }) {
+  const [isLogin, setIsLogin] = useState(true);
+  const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [authError, setAuthError] = useState('');
 
   const [newDocTitle, setNewDocTitle] = useState('');
-  const [currentUser, setCurrentUser] = useState(null);
-  const [isLogin, setIsLogin] = useState(true);
+  const [roomCode, setRoomCode] = useState('');
+  const [docs, setDocs] = useState([]);
+  const [loadingDocs, setLoadingDocs] = useState(Boolean(user));
 
   useEffect(() => {
-    const savedUser = localStorage.getItem('userProfile');
-    if (savedUser) setCurrentUser(JSON.parse(savedUser));
+    document.title = 'SyncScribe — Real-Time Collaborative Workspace';
+    const isDark = localStorage.getItem('theme') === 'dark';
+    document.body.classList.toggle('dark-mode', isDark);
   }, []);
 
-  const createRoom = (e) => {
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    api
+      .listDocs()
+      .then((res) => {
+        if (active) setDocs(res.documents || []);
+      })
+      .catch((err) => {
+        if (active) toast.error(err.message || 'Failed to load documents');
+      })
+      .finally(() => {
+        if (active) setLoadingDocs(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
+  const handleAuthSubmit = async (e) => {
     e.preventDefault();
-    if (newDocTitle.trim()) {
-      const val = newDocTitle.trim();
-      const newRoom = 'doc-' + Math.random().toString(36).substring(2, 9);
-      window.location.hash = val ? `${newRoom}?title=${encodeURIComponent(val)}` : newRoom;
+    setAuthError('');
+    setSubmitting(true);
+    try {
+      const res = isLogin
+        ? await api.login({ email, password })
+        : await api.register({ email, password, name });
+      setPassword('');
+      onAuthSuccess(res.user);
+      toast.success(isLogin ? `Welcome back, ${res.user.name}!` : 'Account created!');
+    } catch (err) {
+      setAuthError(err.message || 'Authentication failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore network error on logout
+    }
+    onLogout();
+  };
+
+  const createRoom = async (e) => {
+    e.preventDefault();
+    if (!newDocTitle.trim()) return;
+    try {
+      const res = await api.createDoc({ title: newDocTitle.trim() });
+      window.location.hash = res.document.id;
+    } catch (err) {
+      toast.error(err.message || 'Failed to create document');
     }
   };
 
   const joinRoom = (e) => {
     e.preventDefault();
-    if (roomCode.trim()) {
-      let code = roomCode.trim();
-      if (code.startsWith('#')) code = code.substring(1);
+    if (!roomCode.trim()) return;
+    let code = roomCode.trim();
+    if (code.includes('#')) {
+      code = code.split('#').pop();
+    }
+    code = code.split('?')[0].trim();
+    if (code) {
       window.location.hash = code;
     }
   };
 
-  const deleteRecent = (e, id) => {
+  const handleDeleteDoc = async (e, id) => {
     e.stopPropagation();
-    const updated = recentDocs.filter(d => d.id !== id);
-    setRecentDocs(updated);
-    localStorage.setItem('recentDocs', JSON.stringify(updated));
-  };
-
-  const handleFileUpload = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const content = event.target.result;
-      localStorage.setItem('importFileContent', content);
-      
-      const fileName = file.name.replace(/\.[^/.]+$/, ""); // strip extension
-      const newRoom = 'doc-' + Math.random().toString(36).substring(2, 9);
-      window.location.hash = fileName ? `${newRoom}?title=${encodeURIComponent(fileName)}` : newRoom;
-    };
-    if (file.name.endsWith('.txt') || file.name.endsWith('.html')) {
-      reader.readAsText(file);
-    } else {
-      alert('Only .txt and .html files are supported right now.');
+    if (!window.confirm('Delete this document permanently for all collaborators?')) return;
+    try {
+      await api.deleteDoc(id);
+      setDocs((prev) => prev.filter((d) => d.id !== id));
+      toast.success('Document deleted');
+    } catch (err) {
+      toast.error(err.message || 'Failed to delete document');
     }
   };
 
+  const handleFileUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
 
-  const logout = () => {
-    localStorage.removeItem('userProfile');
-    setCurrentUser(null);
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.txt') && !lower.endsWith('.html')) {
+      toast.error('Only .txt and .html files are supported.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      const content = String(event.target?.result || '');
+      const fileName = file.name.replace(/\.[^/.]+$/, '');
+      try {
+        const res = await api.createDoc({ title: fileName || 'Imported Document' });
+        setPendingImport({
+          content,
+          type: lower.endsWith('.html') ? 'html' : 'txt',
+        });
+        window.location.hash = res.document.id;
+      } catch (err) {
+        toast.error(err.message || 'Failed to import file');
+      }
+    };
+    reader.readAsText(file);
   };
 
-  if (!currentUser) {
+  if (!user) {
     return (
       <div className="login-page-container">
-        {/* LEFT SIDE - BRANDING */}
         <div className="login-hero">
-          <div className="login-hero-pattern"></div>
-          
-          <div style={{ zIndex: 1, maxWidth: '500px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginBottom: '2rem' }}>
-              <div style={{ width: '56px', height: '56px', borderRadius: '16px', overflow: 'hidden', backgroundColor: 'white', padding: '4px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
-                <img src={logo} alt="SyncScribe" style={{ width: '100%', height: '100%', borderRadius: '12px' }} />
+          <div className="login-hero-pattern" />
+          <div className="login-hero-content">
+            <div className="login-brand-row">
+              <div className="login-brand-logo">
+                <img src={logo} alt="SyncScribe" />
               </div>
-              <h1 style={{ fontSize: '3rem', fontWeight: '800', margin: 0, letterSpacing: '-1px', color: 'white' }}>SyncScribe</h1>
+              <h1 className="login-brand-title">SyncScribe</h1>
             </div>
-            
-            <h2 style={{ fontSize: '1.75rem', fontWeight: '600', marginBottom: '1.5rem', lineHeight: '1.3', color: 'white' }}>
+            <h2 className="login-hero-subtitle">
               Write, edit, and create together in real-time.
             </h2>
-            <p style={{ fontSize: '1.1rem', color: '#e0e7ff', lineHeight: '1.6' }}>
-              Experience seamless collaboration with conflict-free syncing, rich text formatting, and instant team chat. Your ultimate workspace for modern ideas.
+            <p className="login-hero-desc">
+              Conflict-free CRDT syncing, role-based access control, version history snapshots, and live room chat — built for modern teams.
             </p>
           </div>
         </div>
 
-        {/* RIGHT SIDE - LOGIN */}
         <div className="login-form-side">
-          <div style={{ width: '100%', maxWidth: '400px', padding: '0 2rem' }}>
-            <h1 style={{ color: '#111827', fontSize: '2rem', marginBottom: '8px', fontWeight: '700' }}>
+          <div className="login-form-card">
+            <h1 className="login-heading">
               {isLogin ? 'Welcome back' : 'Create an account'}
             </h1>
-            <p style={{ color: '#6b7280', fontSize: '1rem', marginBottom: '40px' }}>
-              {isLogin ? 'Please sign in to access your documents.' : 'Sign up to start collaborating.'}
+            <p className="login-subheading">
+              {isLogin
+                ? 'Sign in to access your collaborative workspace.'
+                : 'Sign up to start writing with your team.'}
             </p>
-            
-            <form onSubmit={(e) => {
-              e.preventDefault();
-              const email = document.getElementById('login-email').value;
-              const pass = document.getElementById('login-password').value;
-              if (email && pass) {
-                // Fetch the simulated database of accounts from localStorage
-                const accountsDb = JSON.parse(localStorage.getItem('accountsDb') || '{}');
 
-                if (isLogin) {
-                  // Verify Login
-                  if (!accountsDb[email]) {
-                    alert('Account not found! Please switch to "Sign Up" to create an account.');
-                    return;
-                  }
-                  if (accountsDb[email].password !== pass) {
-                    alert('Incorrect password! Please try again.');
-                    return;
-                  }
-                  // Login Successful
-                  const myUser = accountsDb[email].profile;
-                  setCurrentUser(myUser);
-                  localStorage.setItem('userProfile', JSON.stringify(myUser));
-                  if (onLogin) onLogin();
-                } else {
-                  // Handle Sign Up
-                  if (accountsDb[email]) {
-                    alert('An account with this email already exists! Please sign in.');
-                    return;
-                  }
-                  // Create new account
-                  const name = email.includes('@') ? email.split('@')[0] : email;
-                  const colors = ['#4f46e5', '#ec4899', '#14b8a6', '#f59e0b', '#8b5cf6', '#ef4444', '#10b981'];
-                  const myUser = { 
-                    name: name.charAt(0).toUpperCase() + name.slice(1), 
-                    color: colors[Math.floor(Math.random() * colors.length)],
-                    email: email
-                  };
-                  
-                  accountsDb[email] = {
-                    password: pass,
-                    profile: myUser
-                  };
-                  localStorage.setItem('accountsDb', JSON.stringify(accountsDb));
-                  
-                  // Automatically log them in after sign up
-                  setCurrentUser(myUser);
-                  localStorage.setItem('userProfile', JSON.stringify(myUser));
-                  if (onLogin) onLogin();
-                }
-              }
-            }} style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.9rem', fontWeight: '500', color: '#374151' }}>Email or Username</label>
-                <input id="login-email" type="text" placeholder="name@company.com" required style={{ padding: '14px 16px', borderRadius: '8px', border: '1px solid #d1d5db', outline: 'none', fontSize: '1rem', width: '100%', boxSizing: 'border-box', transition: 'border-color 0.2s' }} onFocus={e => e.target.style.borderColor='#4f46e5'} onBlur={e => e.target.style.borderColor='#d1d5db'} />
-              </div>
-              
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.9rem', fontWeight: '500', color: '#374151' }}>Password</label>
-                <input id="login-password" type="password" placeholder="••••••••" required style={{ padding: '14px 16px', borderRadius: '8px', border: '1px solid #d1d5db', outline: 'none', fontSize: '1rem', width: '100%', boxSizing: 'border-box', transition: 'border-color 0.2s' }} onFocus={e => e.target.style.borderColor='#4f46e5'} onBlur={e => e.target.style.borderColor='#d1d5db'} />
+            {authError && <div className="auth-error-banner">{authError}</div>}
+
+            <form onSubmit={handleAuthSubmit} className="login-form">
+              {!isLogin && (
+                <div className="form-group">
+                  <label htmlFor="auth-name">Display Name</label>
+                  <input
+                    id="auth-name"
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Alex Rivera"
+                    autoComplete="name"
+                    maxLength={40}
+                  />
+                </div>
+              )}
+
+              <div className="form-group">
+                <label htmlFor="auth-email">Email</label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@company.com"
+                  autoComplete="email"
+                  required
+                />
               </div>
 
-              <button type="submit" style={{ backgroundColor: '#4f46e5', color: 'white', padding: '14px', borderRadius: '8px', border: 'none', fontSize: '1rem', fontWeight: '600', cursor: 'pointer', marginTop: '10px', transition: 'background-color 0.2s', boxShadow: '0 4px 6px -1px rgba(79, 70, 229, 0.2)' }} onMouseOver={e => e.target.style.backgroundColor='#4338ca'} onMouseOut={e => e.target.style.backgroundColor='#4f46e5'}>
-                {isLogin ? 'Sign In' : 'Sign Up'}
+              <div className="form-group">
+                <label htmlFor="auth-password">Password</label>
+                <div className="password-input-wrapper">
+                  <input
+                    id="auth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    autoComplete={isLogin ? 'current-password' : 'new-password'}
+                    minLength={6}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="password-toggle-btn"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </div>
+
+              <button type="submit" className="auth-submit-btn" disabled={submitting}>
+                {submitting ? 'Please wait...' : isLogin ? 'Sign In' : 'Sign Up'}
               </button>
             </form>
 
-            <div style={{ marginTop: '24px', textAlign: 'center', fontSize: '0.95rem', color: '#4b5563' }}>
-              {isLogin ? "Don't have an account? " : "Already have an account? "}
-              <span onClick={() => setIsLogin(!isLogin)} style={{ color: '#4f46e5', fontWeight: '600', cursor: 'pointer' }}>
+            <div className="auth-switch-row">
+              {isLogin ? "Don't have an account? " : 'Already have an account? '}
+              <button
+                type="button"
+                className="auth-switch-btn"
+                onClick={() => {
+                  setIsLogin(!isLogin);
+                  setAuthError('');
+                }}
+              >
                 {isLogin ? 'Sign up' : 'Sign in'}
-              </span>
+              </button>
             </div>
           </div>
         </div>
@@ -184,82 +246,118 @@ export default function Dashboard({ onLogin }) {
   }
 
   return (
-    <div className="dashboard-container" style={{ paddingTop: '2rem' }}>
-      <div style={{ position: 'absolute', top: '20px', right: '20px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: '#f9fafb', padding: '6px 12px', borderRadius: '30px', border: '1px solid #e5e7eb' }}>
-          <div style={{ width: '30px', height: '30px', borderRadius: '50%', backgroundColor: currentUser.color, color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 'bold', fontSize: '0.9rem' }}>
-            {currentUser.name.charAt(0).toUpperCase()}
+    <div className="dashboard-container">
+      <div className="dashboard-topbar">
+        <div className="user-pill">
+          <div className="user-avatar-sm" style={{ backgroundColor: user.color }}>
+            {user.name.charAt(0).toUpperCase()}
           </div>
-          <span style={{ fontWeight: '500', fontSize: '0.95rem', color: '#374151' }}>{currentUser.name}</span>
-          <button onClick={logout} style={{ background: 'none', border: 'none', color: '#6b7280', cursor: 'pointer', fontSize: '0.85rem', marginLeft: '8px', textDecoration: 'underline' }}>Sign out</button>
+          <span className="user-pill-name">{user.name}</span>
+          <button type="button" onClick={handleLogout} className="signout-btn">
+            Sign out
+          </button>
         </div>
       </div>
 
-      <div className="dashboard-header" style={{ marginBottom: '3rem' }}>
-        <div className="doc-icon" style={{ margin: '0 auto 20px auto', width: '80px', height: '80px', borderRadius: '20px', overflow: 'hidden', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
-          <img src={logo} alt="SyncScribe Logo" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+      <div className="dashboard-header">
+        <div className="dashboard-logo">
+          <img src={logo} alt="SyncScribe Logo" />
         </div>
-        <h1 style={{ color: '#111827', fontSize: '2.5rem', fontWeight: '700' }}>SyncScribe</h1>
-        <p style={{ color: '#6b7280' }}>Create a new document, join an existing one, or open a local file.</p>
+        <h1>SyncScribe</h1>
+        <p>Create a new document, join a shared room, or import a local file.</p>
       </div>
 
-      <div className="dashboard-actions" style={{ backgroundColor: '#ffffff', padding: '30px', borderRadius: '16px', boxShadow: '0 4px 20px rgba(0,0,0,0.04)', border: '1px solid #f3f4f6' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'center', width: '100%', maxWidth: '400px' }}>
-          <form onSubmit={createRoom} style={{ display: 'flex', gap: '10px', width: '100%' }}>
-            <input 
-              id="newDocTitle"
-              type="text" 
-              placeholder="Enter Document Name..." 
-              value={newDocTitle}
-              onChange={(e) => setNewDocTitle(e.target.value)}
-              disabled={roomCode.trim().length > 0}
-              className="room-input"
-              style={{ flexGrow: 1, padding: '12px 16px', borderRadius: '8px', border: '1px solid #d1d5db', outline: 'none', fontSize: '1rem' }}
-              required
-            />
-            <button type="submit" disabled={roomCode.trim().length > 0} style={{ whiteSpace: 'nowrap', opacity: roomCode.trim().length > 0 ? 0.5 : 1, backgroundColor: '#4f46e5', color: 'white', border: 'none', padding: '0 20px', borderRadius: '8px', fontWeight: '500', cursor: 'pointer', transition: 'background-color 0.2s' }}>+ Create</button>
-          </form>
-        </div>
-        
-        <div style={{ margin: '20px 0', color: '#9ca3af', fontSize: '0.9rem', textTransform: 'uppercase', letterSpacing: '1px' }}>or</div>
+      <div className="dashboard-actions">
+        <form onSubmit={createRoom} className="action-form">
+          <input
+            type="text"
+            placeholder="Enter Document Name..."
+            value={newDocTitle}
+            onChange={(e) => setNewDocTitle(e.target.value)}
+            disabled={roomCode.trim().length > 0}
+            className="room-input"
+            required
+          />
+          <button
+            type="submit"
+            disabled={roomCode.trim().length > 0}
+            className="btn-primary"
+          >
+            + Create
+          </button>
+        </form>
 
-        <form onSubmit={joinRoom} style={{ display: 'flex', gap: '10px', width: '100%', maxWidth: '400px' }}>
-          <input 
-            type="text" 
-            placeholder="Enter Room Code (e.g. doc-xyz)" 
+        <div className="join-divider">or</div>
+
+        <form onSubmit={joinRoom} className="action-form">
+          <input
+            type="text"
+            placeholder="Enter Room Code or Share Link"
             value={roomCode}
             onChange={(e) => setRoomCode(e.target.value)}
             disabled={newDocTitle.trim().length > 0}
             className="room-input"
-            style={{ flexGrow: 1, padding: '12px 16px', borderRadius: '8px', border: '1px solid #d1d5db', outline: 'none', fontSize: '1rem' }}
           />
-          <button type="submit" disabled={newDocTitle.trim().length > 0} style={{ opacity: newDocTitle.trim().length > 0 ? 0.5 : 1, backgroundColor: 'white', color: '#4f46e5', border: '1px solid #4f46e5', padding: '0 24px', borderRadius: '8px', fontWeight: '500', cursor: 'pointer' }}>Join</button>
+          <button
+            type="submit"
+            disabled={newDocTitle.trim().length > 0}
+            className="btn-secondary"
+          >
+            Join
+          </button>
         </form>
 
-        <div style={{ margin: '20px 0', color: '#9ca3af', fontSize: '0.9rem', textTransform: 'uppercase', letterSpacing: '1px' }}>or</div>
-        
-        <label style={{ cursor: 'pointer', display: 'inline-block', color: '#4b5563', fontWeight: '500', padding: '10px 20px', backgroundColor: '#f3f4f6', borderRadius: '8px', transition: 'background-color 0.2s' }} onMouseOver={e => e.target.style.backgroundColor='#e5e7eb'} onMouseOut={e => e.target.style.backgroundColor='#f3f4f6'}>
-          📁 Open Local File
-          <input type="file" accept=".txt,.html" onChange={handleFileUpload} style={{ display: 'none' }} />
+        <div className="join-divider">or</div>
+
+        <label className="upload-btn">
+          📁 Open Local File (.txt / .html)
+          <input
+            type="file"
+            accept=".txt,.html"
+            onChange={handleFileUpload}
+            style={{ display: 'none' }}
+          />
         </label>
       </div>
 
-      {recentDocs.length > 0 && (
-        <div className="recent-docs-section" style={{ marginTop: '3rem' }}>
-          <h2 style={{ color: '#111827', fontSize: '1.25rem', borderBottom: '1px solid #e5e7eb', paddingBottom: '10px', marginBottom: '20px' }}>Recent Documents</h2>
-          <div className="recent-docs-list" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))', gap: '16px' }}>
-            {recentDocs.map(doc => (
-              <div key={doc.id} className="recent-doc-card" onClick={() => window.location.hash = doc.id} style={{ backgroundColor: 'white', border: '1px solid #e5e7eb', padding: '16px', borderRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', transition: 'all 0.2s' }} onMouseOver={e => {e.currentTarget.style.borderColor='#4f46e5'; e.currentTarget.style.boxShadow='0 4px 12px rgba(79, 70, 229, 0.1)'}} onMouseOut={e => {e.currentTarget.style.borderColor='#e5e7eb'; e.currentTarget.style.boxShadow='none'}}>
+      <div className="recent-docs-section">
+        <h2>Your Documents</h2>
+        {loadingDocs ? (
+          <p className="muted-text">Loading documents...</p>
+        ) : docs.length === 0 ? (
+          <p className="muted-text">No documents yet. Create your first one above!</p>
+        ) : (
+          <div className="recent-docs-list">
+            {docs.map((doc) => (
+              <div
+                key={doc.id}
+                className="recent-doc-card"
+                onClick={() => {
+                  window.location.hash = doc.id;
+                }}
+              >
                 <div className="recent-doc-info">
-                  <div className="recent-doc-title" style={{ fontWeight: '500', color: '#111827', marginBottom: '4px' }}>{doc.title || 'Untitled Document'}</div>
-                  <div className="recent-doc-id" style={{ color: '#6b7280', fontSize: '0.85rem' }}>#{doc.id}</div>
+                  <div className="recent-doc-title">{doc.title || 'Untitled Document'}</div>
+                  <div className="recent-doc-meta">
+                    <span className="role-badge">{doc.role}</span>
+                    <span className="recent-doc-id">#{doc.id}</span>
+                  </div>
                 </div>
-                <button className="delete-recent-btn" onClick={(e) => deleteRecent(e, doc.id)} style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', fontSize: '1.2rem', padding: '4px' }}>✕</button>
+                {doc.role === 'owner' && (
+                  <button
+                    type="button"
+                    className="delete-recent-btn"
+                    title="Delete Document"
+                    onClick={(e) => handleDeleteDoc(e, doc.id)}
+                  >
+                    ✕
+                  </button>
+                )}
               </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
