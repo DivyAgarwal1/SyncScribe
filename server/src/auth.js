@@ -100,18 +100,23 @@ function clearAuthCookie(res) {
   });
 }
 
-function requireAuth(req, res, next) {
-  const token = extractToken(req);
-  const payload = verifyToken(token);
-  if (!payload || !payload.sub) {
-    return res.status(401).json({ error: 'Authentication required' });
+async function requireAuth(req, res, next) {
+  try {
+    const token = extractToken(req);
+    const payload = verifyToken(token);
+    if (!payload || !payload.sub) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    const user = await findUserById(payload.sub);
+    if (!user) {
+      return res.status(401).json({ error: 'User session is no longer valid' });
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    console.error('[auth/requireAuth]', err);
+    return res.status(500).json({ error: 'Authentication check failed' });
   }
-  const user = findUserById(payload.sub);
-  if (!user) {
-    return res.status(401).json({ error: 'User session is no longer valid' });
-  }
-  req.user = user;
-  next();
 }
 
 module.exports = {

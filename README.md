@@ -36,8 +36,8 @@ flowchart LR
     WS["Yjs WSManager\nServer-Side RBAC & Rate Limiting"]
   end
 
-  DB[("SQLite (WAL)\nUsers, Docs, Permissions,\nYjs State & Snapshots")]
-  REDIS[("Redis Pub/Sub\n(Optional Multi-Instance Sync)")]
+  DB[("PostgreSQL / SQLite\nUsers, Docs, Permissions,\nYjs State & Snapshots")]
+  REDIS[("Redis Pub/Sub\n(Multi-Instance Sync)")]
 
   A <-->|"HTTP + WS (JWT Cookie)"| Server
   B <-->|"HTTP + WS (Read-Only Enforced)"| Server
@@ -68,8 +68,8 @@ flowchart LR
 | **Frontend** | React 19, Vite 8, Quill 2, `quill-cursors`, `highlight.js`, `DOMPurify`, `Turndown` |
 | **CRDT & Sync** | Yjs, `y-protocols`, `y-websocket`, `y-indexeddb`, `y-quill` |
 | **Backend** | Node.js 22+, Express 5, `ws`, `bcryptjs`, `jsonwebtoken`, `express-rate-limit` |
-| **Storage & Scaling** | SQLite (`node:sqlite` in WAL mode), optional Redis (`ioredis`) Pub/Sub |
-| **Quality & CI** | `oxlint`, Vitest, `node:test`, GitHub Actions |
+| **Storage & Scaling** | PostgreSQL (`pg` pool via `DATABASE_URL`) with SQLite (`node:sqlite` WAL) fallback, Redis (`ioredis`) Pub/Sub |
+| **Containers & CI** | Multi-stage `Dockerfile`, `docker-compose.yml` (App + Postgres + Redis), `oxlint`, Vitest, `node:test`, GitHub Actions |
 
 ---
 
@@ -90,7 +90,20 @@ flowchart LR
 
 ---
 
-## Local Development
+## Quick Start with Docker Compose (Recommended)
+
+Run the full stack (**SyncScribe + PostgreSQL 16 + Redis 7**) with a single command:
+
+```bash
+git clone https://github.com/DivyAgarwal1/syncscribe.git
+cd syncscribe
+docker compose up --build
+# Open http://localhost:1234
+```
+
+---
+
+## Local Development (Without Docker)
 
 ### 1. Clone & Install
 ```bash
@@ -136,5 +149,5 @@ SyncScribe is configured as a single-service monorepo for platforms like **Rende
 3. **Environment Variables:**
    - `NODE_ENV=production`
    - `JWT_SECRET=<strong-random-secret>`
-   - `DB_PATH=/var/data/syncscribe.sqlite` *(mount a persistent disk so SQLite survives redeploys)*
+   - `DATABASE_URL=<postgres-connection-string>` *(recommended for production / multi-instance scaling; falls back to SQLite via `DB_PATH` if unset)*
    - `REDIS_URL=<redis-connection-string>` *(optional, for multi-instance WebSocket scaling)*

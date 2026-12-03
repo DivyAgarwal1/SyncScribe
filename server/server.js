@@ -8,8 +8,6 @@ const { createApp } = require('./src/app');
 const port = process.env.PORT || 1234;
 const WS_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
 
-initDb();
-
 const wsManager = new WSManager();
 wsManager.initRedis();
 
@@ -22,19 +20,30 @@ const wss = new WebSocket.Server({
 });
 
 wss.on('connection', (conn, req) => {
-  wsManager.handleConnection(conn, req);
+  wsManager.handleConnection(conn, req).catch((err) => {
+    console.error('[ws] Unhandled connection error:', err);
+    conn.close(1011, 'Internal server error');
+  });
 });
 
-server.listen(port, () => {
-  console.log(`SyncScribe HTTP & WebSocket server listening on port ${port}`);
+async function start() {
+  await initDb();
+  server.listen(port, () => {
+    console.log(`SyncScribe HTTP & WebSocket server listening on port ${port}`);
+  });
+}
+
+start().catch((err) => {
+  console.error('[server] Fatal startup error:', err);
+  process.exit(1);
 });
 
 async function shutdown(signal) {
   console.log(`\nReceived ${signal}. Gracefully shutting down...`);
   await wsManager.shutdown();
   wss.close(() => {
-    server.close(() => {
-      closeDb();
+    server.close(async () => {
+      await closeDb();
       console.log('Shutdown complete.');
       process.exit(0);
     });

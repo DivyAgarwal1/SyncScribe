@@ -52,7 +52,7 @@ function connectWs(roomId, cookie) {
 
 describe('SyncScribe Backend Integration', () => {
   before(async () => {
-    initDb(':memory:');
+    await initDb(':memory:');
     wsManager = new WSManager();
     const app = createApp(wsManager);
     server = http.createServer(app);
@@ -69,7 +69,7 @@ describe('SyncScribe Backend Integration', () => {
     await wsManager.shutdown();
     await new Promise((resolve) => wss.close(resolve));
     await new Promise((resolve) => server.close(resolve));
-    closeDb();
+    await closeDb();
   });
 
   it('GET /health returns ok status and metrics', async () => {

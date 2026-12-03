@@ -34,3 +34,6 @@ jobs:
 
       - name: Build production client
         run: npm run build
+
+      - name: Verify Docker image build
+        run: docker build -t syncscribe:ci .

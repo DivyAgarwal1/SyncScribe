@@ -30,7 +30,7 @@ router.post('/register', async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
     }
 
-    const existing = findUserByEmail(email);
+    const existing = await findUserByEmail(email);
     if (existing) {
       return res.status(409).json({ error: 'An account with this email already exists.' });
     }
@@ -42,7 +42,7 @@ router.post('/register', async (req, res) => {
 
     const passwordHash = await hashPassword(password);
     const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-    const user = createUser({ email, name: derivedName, passwordHash, color });
+    const user = await createUser({ email, name: derivedName, passwordHash, color });
 
     const token = signToken(user);
     setAuthCookie(res, token);
@@ -62,7 +62,7 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Email and password are required.' });
     }
 
-    const row = findUserByEmail(email);
+    const row = await findUserByEmail(email);
     if (!row) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
@@ -92,15 +92,20 @@ router.get('/me', requireAuth, (req, res) => {
   return res.json({ user: req.user });
 });
 
-router.patch('/me', requireAuth, (req, res) => {
-  const { name } = req.body || {};
-  if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 40) {
-    return res.status(400).json({ error: 'Display name must be between 1 and 40 characters.' });
+router.patch('/me', requireAuth, async (req, res) => {
+  try {
+    const { name } = req.body || {};
+    if (typeof name !== 'string' || name.trim().length === 0 || name.trim().length > 40) {
+      return res.status(400).json({ error: 'Display name must be between 1 and 40 characters.' });
+    }
+    const updated = await updateUserName(req.user.id, name);
+    const token = signToken(updated);
+    setAuthCookie(res, token);
+    return res.json({ user: updated });
+  } catch (err) {
+    console.error('[auth/me]', err);
+    return res.status(500).json({ error: 'Failed to update profile.' });
   }
-  const updated = updateUserName(req.user.id, name);
-  const token = signToken(updated);
-  setAuthCookie(res, token);
-  return res.json({ user: updated });
 });
 
 module.exports = router;

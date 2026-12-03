@@ -1,13 +1,124 @@
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
 
-let db = null;
+let driver = null; // 'postgres' | 'sqlite'
+let sqliteDb = null;
+let pgPool = null;
 
-function initDb(customPath) {
-  if (db) return db;
+function toPgSql(sql) {
+  let idx = 0;
+  return sql.replace(/\?/g, () => `$${++idx}`);
+}
 
+function shouldUsePgSsl(databaseUrl) {
+  if (process.env.DATABASE_SSL === 'false' || databaseUrl.includes('sslmode=disable')) {
+    return false;
+  }
+  if (process.env.DATABASE_SSL === 'true' || databaseUrl.includes('sslmode=require')) {
+    return { rejectUnauthorized: false };
+  }
+  if (process.env.NODE_ENV === 'production') {
+    const isLocal = /@(localhost|127\.0\.0\.1|postgres|db)(:|\/)/i.test(databaseUrl);
+    if (!isLocal) {
+      return { rejectUnauthorized: false };
+    }
+  }
+  return false;
+}
+
+async function queryOne(sql, params = []) {
+  if (!driver) await initDb();
+  if (driver === 'postgres') {
+    const res = await pgPool.query(toPgSql(sql), params);
+    return res.rows[0] || null;
+  }
+  return sqliteDb.prepare(sql).get(...params) || null;
+}
+
+async function queryAll(sql, params = []) {
+  if (!driver) await initDb();
+  if (driver === 'postgres') {
+    const res = await pgPool.query(toPgSql(sql), params);
+    return res.rows;
+  }
+  return sqliteDb.prepare(sql).all(...params);
+}
+
+async function execute(sql, params = []) {
+  if (!driver) await initDb();
+  if (driver === 'postgres') {
+    await pgPool.query(toPgSql(sql), params);
+    return;
+  }
+  sqliteDb.prepare(sql).run(...params);
+}
+
+async function initDb(customPath) {
+  if (driver) return driver;
+
+  const usePostgres = Boolean(process.env.DATABASE_URL) && customPath !== ':memory:';
+
+  if (usePostgres) {
+    const { Pool } = require('pg');
+    const databaseUrl = process.env.DATABASE_URL;
+    pgPool = new Pool({
+      connectionString: databaseUrl,
+      ssl: shouldUsePgSsl(databaseUrl),
+      max: 20,
+      idleTimeoutMillis: 30000,
+    });
+    driver = 'postgres';
+
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        color TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS documents (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        public_access TEXT NOT NULL DEFAULT 'editor' CHECK(public_access IN ('none', 'viewer', 'editor')),
+        yjs_state BYTEA,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS document_permissions (
+        doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
+        created_at BIGINT NOT NULL,
+        PRIMARY KEY (doc_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS document_snapshots (
+        id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        preview TEXT NOT NULL,
+        state BYTEA NOT NULL,
+        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        created_by_name TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_docs_owner ON documents(owner_id);
+      CREATE INDEX IF NOT EXISTS idx_perms_user ON document_permissions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_snapshots_doc ON document_snapshots(doc_id, created_at DESC);
+    `);
+
+    console.log('[db] Connected to PostgreSQL');
+    return driver;
+  }
+
+  const { DatabaseSync } = require('node:sqlite');
   const dbPath = customPath || process.env.DB_PATH || path.join(__dirname, '../data/syncscribe.sqlite');
   if (dbPath !== ':memory:') {
     const dir = path.dirname(dbPath);
@@ -16,11 +127,11 @@ function initDb(customPath) {
     }
   }
 
-  db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode = WAL;');
-  db.exec('PRAGMA foreign_keys = ON;');
+  sqliteDb = new DatabaseSync(dbPath);
+  sqliteDb.exec('PRAGMA journal_mode = WAL;');
+  sqliteDb.exec('PRAGMA foreign_keys = ON;');
 
-  db.exec(`
+  sqliteDb.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT UNIQUE NOT NULL,
@@ -64,19 +175,24 @@ function initDb(customPath) {
     CREATE INDEX IF NOT EXISTS idx_snapshots_doc ON document_snapshots(doc_id, created_at DESC);
   `);
 
-  return db;
+  driver = 'sqlite';
+  return driver;
 }
 
-function getDb() {
-  if (!db) return initDb();
-  return db;
+function getDbDriver() {
+  return driver || 'uninitialized';
 }
 
-function closeDb() {
-  if (db) {
-    db.close();
-    db = null;
+async function closeDb() {
+  if (pgPool) {
+    await pgPool.end();
+    pgPool = null;
   }
+  if (sqliteDb) {
+    sqliteDb.close();
+    sqliteDb = null;
+  }
+  driver = null;
 }
 
 // --- User Queries ---
@@ -88,77 +204,67 @@ function sanitizeUser(row) {
     email: row.email,
     name: row.name,
     color: row.color,
-    createdAt: row.created_at,
+    createdAt: Number(row.created_at),
   };
 }
 
-function createUser({ email, name, passwordHash, color }) {
-  const conn = getDb();
+async function createUser({ email, name, passwordHash, color }) {
   const id = 'usr_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16);
   const now = Date.now();
   const normalizedEmail = email.trim().toLowerCase();
 
-  conn
-    .prepare(
-      'INSERT INTO users (id, email, name, password_hash, color, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-    .run(id, normalizedEmail, name.trim(), passwordHash, color, now);
+  await execute(
+    'INSERT INTO users (id, email, name, password_hash, color, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [id, normalizedEmail, name.trim(), passwordHash, color, now]
+  );
 
   return sanitizeUser({ id, email: normalizedEmail, name: name.trim(), color, created_at: now });
 }
 
-function findUserByEmail(email) {
-  const conn = getDb();
-  return conn
-    .prepare('SELECT * FROM users WHERE email = ?')
-    .get(email.trim().toLowerCase());
+async function findUserByEmail(email) {
+  return queryOne('SELECT * FROM users WHERE email = ?', [email.trim().toLowerCase()]);
 }
 
-function findUserById(id) {
-  const conn = getDb();
-  const row = conn.prepare('SELECT * FROM users WHERE id = ?').get(id);
+async function findUserById(id) {
+  const row = await queryOne('SELECT * FROM users WHERE id = ?', [id]);
   return sanitizeUser(row);
 }
 
-function updateUserName(userId, name) {
-  const conn = getDb();
-  conn.prepare('UPDATE users SET name = ? WHERE id = ?').run(name.trim(), userId);
+async function updateUserName(userId, name) {
+  await execute('UPDATE users SET name = ? WHERE id = ?', [name.trim(), userId]);
   return findUserById(userId);
 }
 
 // --- Document & Permission Queries ---
 
-function createDocument({ id, title, ownerId, publicAccess = 'editor' }) {
-  const conn = getDb();
+async function createDocument({ id, title, ownerId, publicAccess = 'editor' }) {
   const docId = id || 'doc-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
   const now = Date.now();
   const cleanTitle = (title || 'Untitled Document').trim() || 'Untitled Document';
 
-  conn
-    .prepare(
-      'INSERT INTO documents (id, title, owner_id, public_access, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-    .run(docId, cleanTitle, ownerId, publicAccess, now, now);
+  await execute(
+    'INSERT INTO documents (id, title, owner_id, public_access, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [docId, cleanTitle, ownerId, publicAccess, now, now]
+  );
 
-  conn
-    .prepare(
-      'INSERT OR REPLACE INTO document_permissions (doc_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'
-    )
-    .run(docId, ownerId, 'owner', now);
+  await execute(
+    `INSERT INTO document_permissions (doc_id, user_id, role, created_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(doc_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+    [docId, ownerId, 'owner', now]
+  );
 
   return getDocumentById(docId);
 }
 
-function getDocumentById(docId) {
-  const conn = getDb();
-  const row = conn
-    .prepare(
-      `SELECT d.id, d.title, d.owner_id, d.public_access, d.created_at, d.updated_at, u.name AS owner_name, u.email AS owner_email
-       FROM documents d
-       JOIN users u ON u.id = d.owner_id
-       WHERE d.id = ?`
-    )
-    .get(docId);
+async function getDocumentById(docId) {
+  const row = await queryOne(
+    `SELECT d.id, d.title, d.owner_id, d.public_access, d.created_at, d.updated_at, u.name AS owner_name, u.email AS owner_email
+     FROM documents d
+     JOIN users u ON u.id = d.owner_id
+     WHERE d.id = ?`,
+    [docId]
+  );
 
   if (!row) return null;
   return {
@@ -168,22 +274,20 @@ function getDocumentById(docId) {
     ownerName: row.owner_name,
     ownerEmail: row.owner_email,
     publicAccess: row.public_access,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
   };
 }
 
-function getUserRoleForDocument(docId, userId) {
-  const conn = getDb();
-  const doc = conn
-    .prepare('SELECT owner_id, public_access FROM documents WHERE id = ?')
-    .get(docId);
+async function getUserRoleForDocument(docId, userId) {
+  const doc = await queryOne('SELECT owner_id, public_access FROM documents WHERE id = ?', [docId]);
   if (!doc) return null;
   if (doc.owner_id === userId) return 'owner';
 
-  const perm = conn
-    .prepare('SELECT role FROM document_permissions WHERE doc_id = ? AND user_id = ?')
-    .get(docId, userId);
+  const perm = await queryOne(
+    'SELECT role FROM document_permissions WHERE doc_id = ? AND user_id = ?',
+    [docId, userId]
+  );
 
   if (perm) return perm.role;
   if (doc.public_access === 'editor') return 'editor';
@@ -191,21 +295,19 @@ function getUserRoleForDocument(docId, userId) {
   return null;
 }
 
-function listDocumentsForUser(userId) {
-  const conn = getDb();
-  const rows = conn
-    .prepare(
-      `SELECT d.id, d.title, d.owner_id, d.public_access, d.created_at, d.updated_at,
-              COALESCE(p.role, CASE WHEN d.owner_id = ? THEN 'owner' ELSE d.public_access END) AS role,
-              u.name AS owner_name
-       FROM documents d
-       JOIN users u ON u.id = d.owner_id
-       LEFT JOIN document_permissions p ON p.doc_id = d.id AND p.user_id = ?
-       WHERE d.owner_id = ? OR p.user_id = ?
-       ORDER BY d.updated_at DESC
-       LIMIT 50`
-    )
-    .all(userId, userId, userId, userId);
+async function listDocumentsForUser(userId) {
+  const rows = await queryAll(
+    `SELECT d.id, d.title, d.owner_id, d.public_access, d.created_at, d.updated_at,
+            COALESCE(p.role, CASE WHEN d.owner_id = ? THEN 'owner' ELSE d.public_access END) AS role,
+            u.name AS owner_name
+     FROM documents d
+     JOIN users u ON u.id = d.owner_id
+     LEFT JOIN document_permissions p ON p.doc_id = d.id AND p.user_id = ?
+     WHERE d.owner_id = ? OR p.user_id = ?
+     ORDER BY d.updated_at DESC
+     LIMIT 50`,
+    [userId, userId, userId, userId]
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -214,104 +316,111 @@ function listDocumentsForUser(userId) {
     ownerName: r.owner_name,
     publicAccess: r.public_access,
     role: r.role,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
   }));
 }
 
-function updateDocument(docId, { title, publicAccess }) {
-  const conn = getDb();
+async function updateDocument(docId, { title, publicAccess }) {
   const now = Date.now();
   if (typeof title === 'string') {
-    conn
-      .prepare('UPDATE documents SET title = ?, updated_at = ? WHERE id = ?')
-      .run(title.trim() || 'Untitled Document', now, docId);
+    await execute('UPDATE documents SET title = ?, updated_at = ? WHERE id = ?', [
+      title.trim() || 'Untitled Document',
+      now,
+      docId,
+    ]);
   }
   if (typeof publicAccess === 'string' && ['none', 'viewer', 'editor'].includes(publicAccess)) {
-    conn
-      .prepare('UPDATE documents SET public_access = ?, updated_at = ? WHERE id = ?')
-      .run(publicAccess, now, docId);
+    await execute('UPDATE documents SET public_access = ?, updated_at = ? WHERE id = ?', [
+      publicAccess,
+      now,
+      docId,
+    ]);
   }
   return getDocumentById(docId);
 }
 
-function deleteDocument(docId) {
-  const conn = getDb();
-  conn.prepare('DELETE FROM documents WHERE id = ?').run(docId);
+async function deleteDocument(docId) {
+  await execute('DELETE FROM documents WHERE id = ?', [docId]);
 }
 
-function listCollaborators(docId) {
-  const conn = getDb();
-  const rows = conn
-    .prepare(
-      `SELECT u.id, u.email, u.name, u.color, p.role
-       FROM document_permissions p
-       JOIN users u ON u.id = p.user_id
-       WHERE p.doc_id = ?
-       ORDER BY CASE p.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.name ASC`
-    )
-    .all(docId);
-  return rows;
+async function listCollaborators(docId) {
+  return queryAll(
+    `SELECT u.id, u.email, u.name, u.color, p.role
+     FROM document_permissions p
+     JOIN users u ON u.id = p.user_id
+     WHERE p.doc_id = ?
+     ORDER BY CASE p.role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, u.name ASC`,
+    [docId]
+  );
 }
 
-function setDocumentPermission(docId, userId, role) {
-  const conn = getDb();
+async function setDocumentPermission(docId, userId, role) {
   const now = Date.now();
-  conn
-    .prepare(
-      `INSERT INTO document_permissions (doc_id, user_id, role, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(doc_id, user_id) DO UPDATE SET role = excluded.role`
-    )
-    .run(docId, userId, role, now);
+  await execute(
+    `INSERT INTO document_permissions (doc_id, user_id, role, created_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(doc_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+    [docId, userId, role, now]
+  );
 }
 
-function removeDocumentPermission(docId, userId) {
-  const conn = getDb();
-  conn
-    .prepare('DELETE FROM document_permissions WHERE doc_id = ? AND user_id = ? AND role != ?')
-    .run(docId, userId, 'owner');
+async function removeDocumentPermission(docId, userId) {
+  await execute(
+    'DELETE FROM document_permissions WHERE doc_id = ? AND user_id = ? AND role != ?',
+    [docId, userId, 'owner']
+  );
 }
 
 // --- Yjs Binary State Persistence ---
 
-function loadDocumentState(docId) {
-  const conn = getDb();
-  const row = conn.prepare('SELECT yjs_state FROM documents WHERE id = ?').get(docId);
+async function loadDocumentState(docId) {
+  const row = await queryOne('SELECT yjs_state FROM documents WHERE id = ?', [docId]);
   if (!row || !row.yjs_state) return null;
   return new Uint8Array(row.yjs_state);
 }
 
-function saveDocumentState(docId, stateUint8Array, title) {
-  const conn = getDb();
+async function saveDocumentState(docId, stateUint8Array, title) {
   const now = Date.now();
   const buf = Buffer.from(stateUint8Array);
   if (typeof title === 'string' && title.trim()) {
-    conn
-      .prepare('UPDATE documents SET yjs_state = ?, title = ?, updated_at = ? WHERE id = ?')
-      .run(buf, title.trim(), now, docId);
+    await execute('UPDATE documents SET yjs_state = ?, title = ?, updated_at = ? WHERE id = ?', [
+      buf,
+      title.trim(),
+      now,
+      docId,
+    ]);
   } else {
-    conn
-      .prepare('UPDATE documents SET yjs_state = ?, updated_at = ? WHERE id = ?')
-      .run(buf, now, docId);
+    await execute('UPDATE documents SET yjs_state = ?, updated_at = ? WHERE id = ?', [
+      buf,
+      now,
+      docId,
+    ]);
   }
 }
 
 // --- Version History Snapshots ---
 
-function createSnapshot({ docId, label, preview, stateUint8Array, createdBy, createdByName }) {
-  const conn = getDb();
+async function createSnapshot({ docId, label, preview, stateUint8Array, createdBy, createdByName }) {
   const id = 'snap_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
   const now = Date.now();
   const cleanLabel = (label || 'Manual Snapshot').trim();
   const cleanPreview = (preview || '').slice(0, 240);
 
-  conn
-    .prepare(
-      `INSERT INTO document_snapshots (id, doc_id, label, preview, state, created_by, created_by_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(id, docId, cleanLabel, cleanPreview, Buffer.from(stateUint8Array), createdBy || null, createdByName || 'Unknown', now);
+  await execute(
+    `INSERT INTO document_snapshots (id, doc_id, label, preview, state, created_by, created_by_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      docId,
+      cleanLabel,
+      cleanPreview,
+      Buffer.from(stateUint8Array),
+      createdBy || null,
+      createdByName || 'Unknown',
+      now,
+    ]
+  );
 
   return {
     id,
@@ -323,17 +432,15 @@ function createSnapshot({ docId, label, preview, stateUint8Array, createdBy, cre
   };
 }
 
-function listSnapshots(docId) {
-  const conn = getDb();
-  const rows = conn
-    .prepare(
-      `SELECT id, doc_id, label, preview, created_by_name, created_at
-       FROM document_snapshots
-       WHERE doc_id = ?
-       ORDER BY created_at DESC
-       LIMIT 50`
-    )
-    .all(docId);
+async function listSnapshots(docId) {
+  const rows = await queryAll(
+    `SELECT id, doc_id, label, preview, created_by_name, created_at
+     FROM document_snapshots
+     WHERE doc_id = ?
+     ORDER BY created_at DESC
+     LIMIT 50`,
+    [docId]
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -341,15 +448,15 @@ function listSnapshots(docId) {
     label: r.label,
     preview: r.preview,
     createdByName: r.created_by_name,
-    createdAt: r.created_at,
+    createdAt: Number(r.created_at),
   }));
 }
 
-function getSnapshotById(docId, snapId) {
-  const conn = getDb();
-  const row = conn
-    .prepare('SELECT * FROM document_snapshots WHERE id = ? AND doc_id = ?')
-    .get(snapId, docId);
+async function getSnapshotById(docId, snapId) {
+  const row = await queryOne(
+    'SELECT * FROM document_snapshots WHERE id = ? AND doc_id = ?',
+    [snapId, docId]
+  );
   if (!row) return null;
   return {
     id: row.id,
@@ -358,13 +465,13 @@ function getSnapshotById(docId, snapId) {
     preview: row.preview,
     state: new Uint8Array(row.state),
     createdByName: row.created_by_name,
-    createdAt: row.created_at,
+    createdAt: Number(row.created_at),
   };
 }
 
 module.exports = {
   initDb,
-  getDb,
+  getDbDriver,
   closeDb,
   sanitizeUser,
   createUser,

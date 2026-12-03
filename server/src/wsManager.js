@@ -4,6 +4,7 @@ const awarenessProtocol = require('y-protocols/awareness');
 const encoding = require('lib0/encoding');
 const decoding = require('lib0/decoding');
 const {
+  getDbDriver,
   getDocumentById,
   getUserRoleForDocument,
   loadDocumentState,
@@ -42,16 +43,7 @@ class Room {
     this.saveTimer = null;
     this.redisBridge = redisBridge;
     this.onMetricsUpdate = onMetricsUpdate;
-
-    // Load persisted Yjs state from SQLite
-    const savedState = loadDocumentState(id);
-    if (savedState && savedState.length > 0) {
-      try {
-        Y.applyUpdate(this.doc, savedState, 'db-load');
-      } catch (err) {
-        console.error(`[ws] Failed to hydrate room ${id}:`, err.message);
-      }
-    }
+    this.readyPromise = this.hydrate();
 
     // Broadcast local Y.Doc updates to all connected sockets + Redis + debounced DB save
     this.doc.on('update', (update, origin) => {
@@ -105,6 +97,17 @@ class Room {
     }
   }
 
+  async hydrate() {
+    try {
+      const savedState = await loadDocumentState(this.id);
+      if (savedState && savedState.length > 0) {
+        Y.applyUpdate(this.doc, savedState, 'db-load');
+      }
+    } catch (err) {
+      console.error(`[ws] Failed to hydrate room ${this.id}:`, err.message);
+    }
+  }
+
   scheduleSave() {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
@@ -112,7 +115,7 @@ class Room {
     }, SAVE_DEBOUNCE_MS);
   }
 
-  saveNow() {
+  async saveNow() {
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -121,14 +124,14 @@ class Room {
       const state = Y.encodeStateAsUpdate(this.doc);
       const ymap = this.doc.getMap('metadata');
       const title = typeof ymap.get('title') === 'string' ? ymap.get('title') : undefined;
-      saveDocumentState(this.id, state, title);
+      await saveDocumentState(this.id, state, title);
     } catch (err) {
       console.error(`[ws] Failed to save room ${this.id}:`, err.message);
     }
   }
 
-  destroy() {
-    this.saveNow();
+  async destroy() {
+    await this.saveNow();
     if (this.redisBridge) {
       this.redisBridge.unsubscribeRoom(this.id);
     }
@@ -152,7 +155,7 @@ class WSManager {
     this.redisBridge.init();
   }
 
-  getOrCreateRoom(roomId) {
+  async getOrCreateRoom(roomId) {
     let room = this.rooms.get(roomId);
     if (!room) {
       room = new Room(roomId, this.redisBridge, () => {
@@ -160,10 +163,11 @@ class WSManager {
       });
       this.rooms.set(roomId, room);
     }
+    await room.readyPromise;
     return room;
   }
 
-  handleConnection(conn, req) {
+  async handleConnection(conn, req) {
     // Parse roomId from URL path (e.g. /doc-abc123?token=...)
     const parsedUrl = new URL(req.url || '/', 'http://localhost');
     const roomId = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
@@ -181,20 +185,21 @@ class WSManager {
       return;
     }
 
-    const docRecord = getDocumentById(roomId);
+    const docRecord = await getDocumentById(roomId);
     if (!docRecord) {
       conn.close(4404, 'Document not found');
       return;
     }
 
-    const role = getUserRoleForDocument(roomId, payload.sub);
+    const role = await getUserRoleForDocument(roomId, payload.sub);
     if (!role) {
       conn.close(4403, 'Access denied');
       return;
     }
 
     this.metrics.totalConnections += 1;
-    const room = this.getOrCreateRoom(roomId);
+    const room = await this.getOrCreateRoom(roomId);
+    if (conn.readyState !== 1) return;
     room.conns.set(conn, {
       clientIds: new Set(),
       role,
@@ -302,25 +307,28 @@ class WSManager {
       }
 
       if (room.conns.size === 0) {
-        room.destroy();
         this.rooms.delete(roomId);
+        room.destroy().catch((err) => {
+          console.error(`[ws] Error destroying room ${roomId}:`, err.message);
+        });
       }
     });
   }
 
-  createRoomSnapshot(docId, { label, createdBy, createdByName }) {
-    const docRecord = getDocumentById(docId);
+  async createRoomSnapshot(docId, { label, createdBy, createdByName }) {
+    const docRecord = await getDocumentById(docId);
     if (!docRecord) return null;
 
     let ydoc;
     let isTemp = false;
     const activeRoom = this.rooms.get(docId);
     if (activeRoom) {
+      await activeRoom.readyPromise;
       ydoc = activeRoom.doc;
     } else {
       isTemp = true;
       ydoc = new Y.Doc();
-      const saved = loadDocumentState(docId);
+      const saved = await loadDocumentState(docId);
       if (saved && saved.length > 0) {
         Y.applyUpdate(ydoc, saved);
       }
@@ -341,13 +349,13 @@ class WSManager {
     });
   }
 
-  restoreRoomSnapshot(docId, snap, user) {
-    const activeRoom = this.getOrCreateRoom(docId);
+  async restoreRoomSnapshot(docId, snap, user) {
+    const activeRoom = await this.getOrCreateRoom(docId);
 
     // Save a safety snapshot before overwriting
     const currentState = Y.encodeStateAsUpdate(activeRoom.doc);
     const currentPreview = activeRoom.doc.getText('quill').toString().trim().slice(0, 240);
-    createSnapshot({
+    await createSnapshot({
       docId,
       label: `Auto-backup before restoring "${snap.label}"`,
       preview: currentPreview,
@@ -377,25 +385,25 @@ class WSManager {
       }
     }, 'snapshot-restore');
 
-    activeRoom.saveNow();
+    await activeRoom.saveNow();
 
     // If no active sockets are connected, release the temporary in-memory room
     if (activeRoom.conns.size === 0) {
-      activeRoom.destroy();
+      await activeRoom.destroy();
       this.rooms.delete(docId);
     }
 
     return true;
   }
 
-  closeRoom(docId) {
+  async closeRoom(docId) {
     const room = this.rooms.get(docId);
     if (!room) return;
     for (const conn of room.conns.keys()) {
       conn.close(4410, 'Document deleted');
     }
-    room.destroy();
     this.rooms.delete(docId);
+    await room.destroy();
   }
 
   getMetrics() {
@@ -409,6 +417,7 @@ class WSManager {
       totalConnections: this.metrics.totalConnections,
       totalUpdates: this.metrics.totalUpdates,
       redisEnabled: this.redisBridge.enabled,
+      dbDriver: getDbDriver(),
       uptimeSeconds: Math.floor((Date.now() - this.metrics.startedAt) / 1000),
     };
   }
@@ -418,8 +427,8 @@ class WSManager {
       for (const conn of room.conns.keys()) {
         conn.close(1001, 'Server shutting down');
       }
-      room.destroy();
       this.rooms.delete(roomId);
+      await room.destroy();
     }
     await this.redisBridge.close();
   }

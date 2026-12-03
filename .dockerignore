@@ -1,0 +1,15 @@
+.git
+.gitignore
+.github
+node_modules
+client/node_modules
+server/node_modules
+client/dist
+server/data
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+server/.env
+client/.env
+npm-debug.log*

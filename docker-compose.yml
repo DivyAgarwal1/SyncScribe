@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-syncscribe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-syncscribe_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-syncscribe}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-syncscribe} -d ${POSTGRES_DB:-syncscribe}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-1234}:1234"
+    environment:
+      NODE_ENV: production
+      PORT: 1234
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-in-production}
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:1234}
+      DATABASE_URL: postgres://${POSTGRES_USER:-syncscribe}:${POSTGRES_PASSWORD:-syncscribe_dev_password}@postgres:5432/${POSTGRES_DB:-syncscribe}
+      DATABASE_SSL: "false"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
